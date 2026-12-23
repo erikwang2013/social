@@ -2,7 +2,7 @@
 //! 状态机 + 弹性三件套集成自检（InMemory store，无 IO）。
 //! 语义对照 PHP LiveCenter/RoomCenter：键协议、广播帧、TOCTOU、关播清理。
 
-use bee_live::live::{InMemoryLiveStore, LiveCenter, LiveConfig, LiveError};
+use bee_live::live::{InMemoryLiveStore, LiveCenter, LiveConfig, LiveError, LiveStore, RoomRow};
 use bee_live::protocol::{T_DANMAKU, T_LIVE_CLOSED, T_LIVE_JOIN, T_ROOM_ANSWER, T_ROOM_CLOSED, T_ROOM_ICE, T_ROOM_JOIN, T_ROOM_KICK_MIC, T_ROOM_OFFER};
 use bee_live::voice::{InMemoryRoomStore, RoomCenter, RoomError};
 use serde_json::{json, Value};
@@ -33,8 +33,8 @@ fn live_full_flow() {
     assert_eq!(lc.online_count(id), 1); // 房主 join 不广播
     assert_eq!(lc.list_rooms(0, 10).len(), 1);
     let room = lc.find_room(id).unwrap();
-    assert_eq!(room.push_url, "rtmp://srs.test/live/0");
-    assert_eq!(room.play_url, "http://hls.test/hls/0.m3u8");
+    assert_eq!(room.push_url, "rtmp://srs.test/live/1");
+    assert_eq!(room.play_url, "http://hls.test/hls/1.m3u8");
 
     lc.join(id, 8, true).unwrap();
     assert_eq!(lc.online_count(id), 2);
@@ -72,6 +72,62 @@ fn live_owner_only_close() {
     let id = lc.create(7, "t");
     assert_eq!(lc.close(id, 8), Err(LiveError::Forbidden));
     assert_eq!(lc.find_room(id).unwrap().status, 1);
+}
+
+/// 关播 DB 写失败时不得广播/清理 Redis 实时态（中断回滚）
+struct FailCloseLive(InMemoryLiveStore);
+
+impl LiveStore for FailCloseLive {
+    fn create_room(&self, owner: i64, title: &str, rtmp_host: &str, hls_host: &str) -> i64 {
+        self.0.create_room(owner, title, rtmp_host, hls_host)
+    }
+    fn find_room(&self, id: i64) -> Option<RoomRow> {
+        self.0.find_room(id)
+    }
+    fn list_rooms(&self, offset: u64, limit: u64) -> Vec<RoomRow> {
+        self.0.list_rooms(offset, limit)
+    }
+    fn set_room_closed(&self, _id: i64, _ended_at: &str) -> bool {
+        false
+    }
+    fn sadd(&self, key: &str, member: i64) {
+        self.0.sadd(key, member)
+    }
+    fn srem(&self, key: &str, member: i64) {
+        self.0.srem(key, member)
+    }
+    fn smembers(&self, key: &str) -> Vec<i64> {
+        self.0.smembers(key)
+    }
+    fn scard(&self, key: &str) -> u64 {
+        self.0.scard(key)
+    }
+    fn del(&self, key: &str) {
+        self.0.del(key)
+    }
+    fn danmaku_push(&self, key: &str, msg_json: &str, keep: usize) {
+        self.0.danmaku_push(key, msg_json, keep)
+    }
+    fn danmaku_range(&self, key: &str, limit: usize) -> Vec<String> {
+        self.0.danmaku_range(key, limit)
+    }
+}
+
+#[test]
+fn live_close_storage_failure_keeps_state() {
+    let frames: Frames = Arc::new(Mutex::new(Vec::new()));
+    let f2 = frames.clone();
+    let lc = LiveCenter::new(
+        FailCloseLive(InMemoryLiveStore::new()),
+        live_cfg(),
+        Box::new(move |uid, payload| f2.lock().unwrap().push((uid, payload))),
+    );
+    let id = lc.create(7, "t");
+    lc.join(id, 8, true).unwrap();
+    assert_eq!(lc.close(id, 7), Err(LiveError::Storage));
+    assert_eq!(lc.find_room(id).unwrap().status, 1);
+    assert_eq!(lc.online_count(id), 2);
+    assert!(!frames.lock().unwrap().iter().any(|(_, p)| p.contains(T_LIVE_CLOSED)));
 }
 
 #[test]

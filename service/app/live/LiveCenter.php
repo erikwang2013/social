@@ -3,7 +3,6 @@
 namespace app\live;
 
 use app\model\LiveRoom;
-use app\ws\ConnectionRegistry;
 use app\ws\Deliverer;
 use app\ws\Envelope;
 use app\ws\WsRedis;
@@ -148,19 +147,10 @@ class LiveCenter
             }
             return;
         }
-        // 生产路径：本进程连接直推；其余入队 social:live:broadcast 由 ws worker 定时消费直推
-        // （HTTP worker 触发 close 等广播时 ConnectionRegistry 无连接，必须跨进程桥接）
+        // 统一走 Deliverer：本机连接直推，其他节点/进程按 ws:user 索引入节点队列路由
         $payload = Envelope::encode($frame['type'] ?? '', $frame['data'] ?? []);
-        $remote = false;
         foreach ($uids as $uid) {
-            if (ConnectionRegistry::localFd((int) $uid) !== null) {
-                Deliverer::pushToMember((int) $uid, $payload, false);
-            } else {
-                $remote = true;
-            }
-        }
-        if ($remote) {
-            WsRedis::call(fn($r) => $r->rpush('social:live:broadcast', $payload));
+            Deliverer::pushToMember((int) $uid, $payload, false);
         }
     }
 }

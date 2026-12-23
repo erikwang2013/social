@@ -20,6 +20,8 @@ pub enum RoomError {
     Forbidden,
     #[error("room_mic_full")]
     MicFull,
+    #[error("room_storage_failed")]
+    Storage,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -35,12 +37,12 @@ pub trait RoomStore: Send + Sync {
     fn create_room(&self, owner: i64, name: &str) -> i64;
     fn find_room(&self, id: i64) -> Option<VoiceRoomRow>;
     fn list_rooms(&self, offset: u64, limit: u64) -> Vec<VoiceRoomRow>;
-    fn set_room_closed(&self, id: i64);
+    /// 关房原子写：status=0 与清空成员表同一事务（MySQL 实现），失败返回 false
+    fn close_room(&self, id: i64) -> bool;
     fn member_role(&self, room_id: i64, uid: i64) -> Option<i32>;
-    fn insert_member(&self, room_id: i64, uid: i64, role: i32);
-    fn set_member_role(&self, room_id: i64, uid: i64, role: i32);
+    fn insert_member(&self, room_id: i64, uid: i64, role: i32) -> bool;
+    fn set_member_role(&self, room_id: i64, uid: i64, role: i32) -> bool;
     fn delete_member(&self, room_id: i64, uid: i64);
-    fn delete_room_members(&self, room_id: i64);
     fn member_uids(&self, room_id: i64) -> Vec<i64>;
     fn member_list(&self, room_id: i64) -> Vec<(i64, i32)>;
     fn role_count(&self, room_id: i64, role: i32) -> u64;
@@ -80,7 +82,9 @@ impl<S: RoomStore> RoomCenter<S> {
         // firstOrCreate 语义：不存在才插入，已存在保留原 role
         if self.store.member_role(room_id, uid).is_none() {
             let role = if room.owner_id == uid { 1 } else { 0 };
-            self.store.insert_member(room_id, uid, role);
+            if !self.store.insert_member(room_id, uid, role) {
+                return Err(RoomError::Storage);
+            }
         }
         self.store.sadd(&self.online_key(room_id), uid);
         self.store.sadd(&self.user_key(uid), room_id);
@@ -117,11 +121,14 @@ impl<S: RoomStore> RoomCenter<S> {
         if room.owner_id != owner_uid {
             return Err(RoomError::Forbidden);
         }
-        self.store.set_room_closed(room_id);
-        for uid in self.store.member_uids(room_id) {
+        let uids = self.store.member_uids(room_id);
+        if !self.store.close_room(room_id) {
+            // DB 关房事务失败时保留成员/在线键，避免房间仍 live 但成员与在线态被清空
+            return Err(RoomError::Storage);
+        }
+        for uid in uids {
             self.store.srem(&self.user_key(uid), room_id);
         }
-        self.store.delete_room_members(room_id);
         // 先广播后删在线集合：broadcast 依赖该集合拿接收者
         self.broadcast(room_id, T_ROOM_CLOSED, json!({"room_id": room_id}));
         self.store.del(&self.online_key(room_id));
@@ -135,7 +142,9 @@ impl<S: RoomStore> RoomCenter<S> {
         if self.mic_count(room_id) >= MIC_LIMIT as u64 {
             return Err(RoomError::MicFull);
         }
-        self.store.set_member_role(room_id, uid, 1);
+        if !self.store.set_member_role(room_id, uid, 1) {
+            return Err(RoomError::Storage);
+        }
         self.broadcast(room_id, T_ROOM_UP_MIC, json!({"room_id": room_id, "user_id": uid}));
         Ok(())
     }
@@ -153,7 +162,9 @@ impl<S: RoomStore> RoomCenter<S> {
         if room.owner_id != owner_uid {
             return Err(RoomError::Forbidden);
         }
-        self.store.set_member_role(room_id, target_uid, 0);
+        if !self.store.set_member_role(room_id, target_uid, 0) {
+            return Err(RoomError::Storage);
+        }
         let kick = Envelope::frame(T_ROOM_KICK_MIC, json!({"room_id": room_id, "user_id": target_uid})).encode();
         (self.send)(target_uid, kick);
         self.broadcast(room_id, T_ROOM_DOWN_MIC, json!({"room_id": room_id, "user_id": target_uid}));
@@ -285,7 +296,7 @@ pub struct InMemoryRoomStore {
 
 impl InMemoryRoomStore {
     pub fn new() -> Self {
-        Self::default()
+        Self { next_id: AtomicI64::new(1), ..Default::default() }
     }
 }
 
@@ -300,10 +311,15 @@ impl RoomStore for InMemoryRoomStore {
         self.rooms.lock().unwrap().get(&id).cloned()
     }
 
-    fn set_room_closed(&self, id: i64) {
-        if let Some(r) = self.rooms.lock().unwrap().get_mut(&id) {
-            r.status = 0;
-        }
+    fn close_room(&self, id: i64) -> bool {
+        let mut rooms = self.rooms.lock().unwrap();
+        let Some(r) = rooms.get_mut(&id) else {
+            return false;
+        };
+        r.status = 0;
+        drop(rooms);
+        self.members.lock().unwrap().retain(|(rid, _), _| *rid != id);
+        true
     }
 
     fn list_rooms(&self, offset: u64, limit: u64) -> Vec<VoiceRoomRow> {
@@ -323,22 +339,20 @@ impl RoomStore for InMemoryRoomStore {
         self.members.lock().unwrap().get(&(room_id, uid)).copied()
     }
 
-    fn insert_member(&self, room_id: i64, uid: i64, role: i32) {
+    fn insert_member(&self, room_id: i64, uid: i64, role: i32) -> bool {
         self.members.lock().unwrap().insert((room_id, uid), role);
+        true
     }
 
-    fn set_member_role(&self, room_id: i64, uid: i64, role: i32) {
+    fn set_member_role(&self, room_id: i64, uid: i64, role: i32) -> bool {
         if let Some(r) = self.members.lock().unwrap().get_mut(&(room_id, uid)) {
             *r = role;
         }
+        true
     }
 
     fn delete_member(&self, room_id: i64, uid: i64) {
         self.members.lock().unwrap().remove(&(room_id, uid));
-    }
-
-    fn delete_room_members(&self, room_id: i64) {
-        self.members.lock().unwrap().retain(|(rid, _), _| *rid != room_id);
     }
 
     fn member_uids(&self, room_id: i64) -> Vec<i64> {

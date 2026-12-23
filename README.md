@@ -46,7 +46,7 @@ SVG / PNG）**不是开源资产**，版权归作者所有。未经书面许可�
 - **业务服务**：webman v2（PHP 8.3）承载 REST 与 WebSocket 双通道；直播 / 语聊房 / 1v1 通话状态机已迁 Rust（infrastructure/bee-rust），PHP 控制器经 gRPC 直连；API 通过 `X-Api-Version` 版本化（默认 v1，兼容 `/api/vX` 旧路径）
 - **自建媒体层**：mediasoup SFU（本机 :8790）+ coturn TURN（REST 临时凭证），1v1 语音通话与语聊房（8 席：房主 + 7 麦位）媒体转发
 - **状态分层**：MySQL 为业务事实，Redis 承载会话 / IM / 通话 / 房间实时状态
-- **里程碑**：M0–M5 已交付（语音消息、1v1 通话、语聊房、直播）；M6 交付 live/voice 状态机 Rust 化迁移（PHP 经 gRPC 直连 Rust，熔断/降级/限流）；M6a 交付虚拟经济：钱包（余额/流水，MySQL 唯一事实源）、礼物打赏与主播分成、移动端 IAP 充值（App Store / Google Play / 华为）；M6b 交付支付渠道：充值入账骨架（微信/支付宝/Stripe 回调验签、服务端定价、幂等入账；提现与内部对账均已交付）；M6c 交付 CDN 存储：服务商管理端可配置（S3 兼容：AWS S3 / Cloudflare R2 / 阿里 OSS / 腾讯 COS / Backblaze B2），图片/语音/文件经对象存储 + CDN 分发；M6d 交付管理报表与起始页统计：报表模块（用户/支付/提现——日期筛选、汇总、趋势、分布、Excel 导出），起始页（仪表盘）新增平台统计卡片；v1.1 交付主键治理：bee_live 的 3 处 MySQL 写入改用 idgen_rs snowflake 显式主键，去除对 last_insert_id() 的依赖，对应表去 AUTO_INCREMENT；v1.1.1–v1.1.6 为文档 / CI / 稳定性修复，无新功能；v1.1.14 为安全 / 一致性修复：默认管理员与 JWT 密钥、IAP 全局收据闸门、钱包并发锁、IM 成员校验、微信回调解密、TURN 临时凭证、安装与迁移脚本；v1.1.15 为安全 / 稳定性加固：微信回调商户号与 AppID 校验、Stripe 未付款拦截、支付单歧义拒绝、服务端限流、禁用账号 30s 内生效、WS 登出踢线与入参校验、gRPC 超时、五组运营路由 RBAC、加密密钥统一并在 Rust 侧解密、Docker 图片水印依赖与测试补强
+- **里程碑**：M0–M5 已交付（语音消息、1v1 通话、语聊房、直播）；M6 交付 live/voice 状态机 Rust 化迁移（PHP 经 gRPC 直连 Rust，熔断/降级/限流）；M6a 交付虚拟经济：钱包（余额/流水，MySQL 唯一事实源）、礼物打赏与主播分成、移动端 IAP 充值（App Store / Google Play / 华为）；M6b 交付支付渠道：充值入账骨架（微信/支付宝/Stripe 回调验签、服务端定价、幂等入账；提现与内部对账均已交付）；M6c 交付 CDN 存储：服务商管理端可配置（S3 兼容：AWS S3 / Cloudflare R2 / 阿里 OSS / 腾讯 COS / Backblaze B2），图片/语音/文件经对象存储 + CDN 分发；M6d 交付管理报表与起始页统计：报表模块（用户/支付/提现——日期筛选、汇总、趋势、分布、Excel 导出），起始页（仪表盘）新增平台统计卡片；v1.1 交付主键治理：bee_live 的 3 处 MySQL 写入改用 idgen_rs snowflake 显式主键，去除对 last_insert_id() 的依赖，对应表去 AUTO_INCREMENT；v1.1.1–v1.1.6 为文档 / CI / 稳定性修复，无新功能；v1.1.14 为安全 / 一致性修复：默认管理员与 JWT 密钥、IAP 全局收据闸门、钱包并发锁、IM 成员校验、微信回调解密、TURN 临时凭证、安装与迁移脚本；v1.1.15 为安全 / 稳定性加固：微信回调商户号与 AppID 校验、Stripe 未付款拦截、支付单歧义拒绝、服务端限流、禁用账号 30s 内生效、WS 登出踢线与入参校验、gRPC 超时、五组运营路由 RBAC、加密密钥统一并在 Rust 侧解密、Docker 图片水印依赖与测试补强；v1.1.16 为中断回滚 / 负载均衡一致性加固：Rust 直播建房间单条写入与语音关房事务、存储失败中止状态变更并传播 503/500、实时态孤儿键定时清理、WS 跨节点节点队列路由与 Lua 原子消费 / 跨节点踢线、Rust gRPC 接入限流与熔断、实时广播按 uid 定向投递（修复重复与丢帧）
 
 ## 功能总览
 
@@ -179,7 +179,7 @@ cd admin/apps/flutter && flutter test         # Flutter widget 测试
 cd media/sfu && npm run smoke                 # SFU /signal 协议冒烟（需 Docker 容器或本地 node）
 ```
 
-service 附带 PHPUnit（20 tests / 50 assertions，覆盖支付验签、TURN 凭证、钱包幂等/扣款）；CI 执行 service PHPUnit、admin 依赖安装、Rust 构建与测试；开源版不提供黑盒 E2E 脚本。
+service 附带 PHPUnit（23 tests / 75 assertions，覆盖支付验签、TURN 凭证、钱包幂等/扣款，以及 3 个跨节点投递 / 孤儿键清理集成测试，无本机 Redis 时自动跳过）；CI 执行 service PHPUnit、admin 依赖安装、Rust 构建与测试；开源版不提供黑盒 E2E 脚本。
 
 测试报告（2026-08-27 历史快照，中英双语）本地存储于 [`docs/test-reports/`](docs/test-reports/SUMMARY.md)；该快照对应的 PHP / API / E2E 脚本未随开源版提供，当前仅保留 `service/tests` 下的 PHPUnit。
 

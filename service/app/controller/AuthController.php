@@ -6,7 +6,7 @@ use support\Db;
 use app\model\User;
 use app\model\UserProfile;
 use app\common\JwtHelper;
-use app\ws\WsRedis;
+use app\ws\ConnectionRegistry;
 use Illuminate\Database\QueryException;
 use hg\apidoc\annotation as Apidoc;
 
@@ -151,8 +151,8 @@ class AuthController
             $refreshTtl = (int) config('plugin.erikwang2013.jwt.jwt.refresh_expire', 1209600);
             JwtHelper::revokeSid((string) $request->sid, $refreshTtl);
         }
-        // 通知 ws worker 踢掉该会话的已建立连接（uid:sid，避免误踢同用户新会话）
-        WsRedis::call(fn($r) => $r->rpush('social:ws:kick', "{$request->uid}:{$request->sid}"));
+        // 通知持有该连接的 ws worker 踢掉本会话连接（按 ws:user 索引路由到节点队列，uid:sid 避免误踢同用户新会话）
+        ConnectionRegistry::enqueueKick((int) $request->uid, (string) ($request->sid ?? ''));
         return json(['code' => 0, 'message' => 'ok', 'lang_key' => 'ok']);
     }
 

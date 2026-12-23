@@ -1,19 +1,19 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
-//! 生产存储实现：MySQL（room/member CRUD，表前缀 social_）+ Redis（实时态 + 广播队列）。
-//! Redis 失败静默降级（对齐 PHP WsRedis try/catch 返回 null 语义）；MySQL 失败视为记录
-//! 不存在，连续失败由 http.rs 熔断器切入 503 降级。
-//! 命名规范：库 social、表 social_*、唯一带 social 前缀的 Redis 键为广播队列 social:live:broadcast；
+//! 生产存储实现：MySQL（room/member CRUD，表前缀 social_）+ Redis（实时态 + 跨进程推送队列）。
+//! Redis 失败静默降级（对齐 PHP WsRedis try/catch 返回 null 语义）；MySQL 写失败返回错误
+//! 由上层终止状态变更，连续失败由 social_grpc 熔断器切入 503 降级。
+//! 命名规范：库 social、表 social_*、唯一带 social 前缀的 Redis 键为推送队列 social:live:broadcast；
 //! 状态键 live:room:* / im:room:* 与 PHP 逐字节一致（PHP 侧无前缀）。
 
-use crate::live::{LiveStore, RoomRow};
+use crate::live::{LiveStore, RoomRow, sign_play_url, sign_push_url};
 use crate::voice::{RoomStore, VoiceRoomRow};
 use mysql_async::prelude::Queryable;
-use mysql_async::{Opts, OptsBuilder, Params, Pool};
+use mysql_async::{Opts, OptsBuilder, Params, Pool, TxOpts};
 use idgen_rs::{FastIdGenerator, IGOptions};
 use redis::Commands;
 use std::sync::{Mutex, OnceLock};
 
-/// 广播队列键（PHP LiveCenter/WsServer 同键：rpush → lrange/ltrim 消费）。
+/// 跨进程推送队列键（PHP WsServer 原子弹出后按 uid 投递；消息格式 {"uid":N,"frame":"..."}）。
 pub const BROADCAST_QUEUE: &str = "social:live:broadcast";
 
 pub fn mysql_opts() -> Opts {
@@ -92,10 +92,26 @@ impl RedisConn {
         Some(Self { conn: Mutex::new(conn) })
     }
 
-    /// 广播帧入队 social:live:broadcast，PHP WS worker 消费直推。
-    pub fn enqueue_broadcast(&self, payload: &str) {
+    /// 定向推送消息入队 social:live:broadcast（PHP WS worker 原子消费后按 uid 路由投递）；
+    /// 队列裁剪 10000 条 + 300s 过期，防 ws worker 长时间不可用时无限堆积。
+    pub fn enqueue_push(&self, uid: i64, payload: &str) {
+        let msg = serde_json::json!({"uid": uid, "frame": payload}).to_string();
         if let Ok(mut c) = self.conn.lock() {
-            let _ = c.rpush::<_, _, i64>(BROADCAST_QUEUE, payload);
+            let _: Result<(), _> = redis::pipe()
+                .cmd("RPUSH")
+                .arg(BROADCAST_QUEUE)
+                .arg(&msg)
+                .ignore()
+                .cmd("LTRIM")
+                .arg(BROADCAST_QUEUE)
+                .arg(-10_000)
+                .arg(-1)
+                .ignore()
+                .cmd("EXPIRE")
+                .arg(BROADCAST_QUEUE)
+                .arg(300)
+                .ignore()
+                .query(&mut *c);
         }
     }
 
@@ -169,38 +185,27 @@ impl MySqlLiveStore {
 }
 
 impl LiveStore for MySqlLiveStore {
-    fn create_room(&self, owner: i64, title: &str) -> i64 {
+    fn create_room(&self, owner: i64, title: &str, rtmp_host: &str, hls_host: &str) -> i64 {
         let pool = self.pool.clone();
         let title = title.to_string();
-        let id = id_generator().next_id();
+        let id = id_generator().next_id() as i64;
+        let push = sign_push_url(id, rtmp_host);
+        let play = sign_play_url(id, hls_host);
         self.rt.block_on(async move {
             let Ok(mut conn) = pool.get_conn().await else { return 0 };
+            // 单条 INSERT 同时落推拉流地址：无中间态，进程中断不会留下空 URL 房间
             if conn
                 .exec_drop(
-                    "INSERT INTO social_live_rooms (id, owner_id, title, status, started_at, created_at, updated_at) VALUES (?, ?, ?, 1, NOW(), NOW(), NOW())",
-                    Params::from((id as i64, owner, title.as_str())),
+                    "INSERT INTO social_live_rooms (id, owner_id, title, status, push_url, play_url, started_at, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, NOW(), NOW(), NOW())",
+                    Params::from((id, owner, title.as_str(), push.as_str(), play.as_str())),
                 )
                 .await
                 .is_err()
             {
                 return 0;
             }
-            id as i64
+            id
         })
-    }
-
-    fn set_room_urls(&self, id: i64, push_url: &str, play_url: &str) {
-        let pool = self.pool.clone();
-        let (push, play) = (push_url.to_string(), play_url.to_string());
-        self.rt.block_on(async move {
-            let Ok(mut conn) = pool.get_conn().await else { return };
-            let _ = conn
-                .exec_drop(
-                    "UPDATE social_live_rooms SET push_url = ?, play_url = ?, updated_at = NOW() WHERE id = ?",
-                    Params::from((push.as_str(), play.as_str(), id)),
-                )
-                .await;
-        });
     }
 
     fn find_room(&self, id: i64) -> Option<RoomRow> {
@@ -227,18 +232,18 @@ impl LiveStore for MySqlLiveStore {
         })
     }
 
-    fn set_room_closed(&self, id: i64, ended_at: &str) {
+    fn set_room_closed(&self, id: i64, ended_at: &str) -> bool {
         let _ = ended_at; // 真实时钟走 MySQL NOW()；占位时钟仅供 InMemory 测试
         let pool = self.pool.clone();
         self.rt.block_on(async move {
-            let Ok(mut conn) = pool.get_conn().await else { return };
-            let _ = conn
-                .exec_drop(
-                    "UPDATE social_live_rooms SET status = 0, ended_at = NOW(), updated_at = NOW() WHERE id = ?",
-                    Params::from((id,)),
-                )
-                .await;
-        });
+            let Ok(mut conn) = pool.get_conn().await else { return false };
+            conn.exec_drop(
+                "UPDATE social_live_rooms SET status = 0, ended_at = NOW(), updated_at = NOW() WHERE id = ?",
+                Params::from((id,)),
+            )
+            .await
+            .is_ok()
+        })
     }
 
     fn list_rooms(&self, offset: u64, limit: u64) -> Vec<RoomRow> {
@@ -339,14 +344,26 @@ impl RoomStore for MySqlRoomStore {
         })
     }
 
-    fn set_room_closed(&self, id: i64) {
+    fn close_room(&self, id: i64) -> bool {
         let pool = self.pool.clone();
         self.rt.block_on(async move {
-            let Ok(mut conn) = pool.get_conn().await else { return };
-            let _ = conn
+            let Ok(mut conn) = pool.get_conn().await else { return false };
+            let Ok(mut tx) = conn.start_transaction(TxOpts::default()).await else { return false };
+            // 关房状态与清成员同一事务：中断不会留下「房间已关但成员行残留」或反向半态
+            let ok = tx
                 .exec_drop("UPDATE social_voice_rooms SET status = 0, updated_at = NOW() WHERE id = ?", Params::from((id,)))
-                .await;
-        });
+                .await
+                .is_ok()
+                && tx
+                    .exec_drop("DELETE FROM social_voice_room_members WHERE room_id = ?", Params::from((id,)))
+                    .await
+                    .is_ok();
+            if !ok {
+                let _ = tx.rollback().await;
+                return false;
+            }
+            tx.commit().await.is_ok()
+        })
     }
 
     fn list_rooms(&self, offset: u64, limit: u64) -> Vec<VoiceRoomRow> {
@@ -376,32 +393,32 @@ impl RoomStore for MySqlRoomStore {
         })
     }
 
-    fn insert_member(&self, room_id: i64, uid: i64, role: i32) {
+    fn insert_member(&self, room_id: i64, uid: i64, role: i32) -> bool {
         let pool = self.pool.clone();
         let id = id_generator().next_id();
         self.rt.block_on(async move {
-            let Ok(mut conn) = pool.get_conn().await else { return };
+            let Ok(mut conn) = pool.get_conn().await else { return false };
             // firstOrCreate 语义：唯一键冲突时保留原 role 不覆盖
-            let _ = conn
-                .exec_drop(
-                    "INSERT INTO social_voice_room_members (id, room_id, user_id, role, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW()) ON DUPLICATE KEY UPDATE role = role",
-                    Params::from((id as i64, room_id, uid, role)),
-                )
-                .await;
-        });
+            conn.exec_drop(
+                "INSERT INTO social_voice_room_members (id, room_id, user_id, role, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW()) ON DUPLICATE KEY UPDATE role = role",
+                Params::from((id as i64, room_id, uid, role)),
+            )
+            .await
+            .is_ok()
+        })
     }
 
-    fn set_member_role(&self, room_id: i64, uid: i64, role: i32) {
+    fn set_member_role(&self, room_id: i64, uid: i64, role: i32) -> bool {
         let pool = self.pool.clone();
         self.rt.block_on(async move {
-            let Ok(mut conn) = pool.get_conn().await else { return };
-            let _ = conn
-                .exec_drop(
-                    "UPDATE social_voice_room_members SET role = ?, updated_at = NOW() WHERE room_id = ? AND user_id = ?",
-                    Params::from((role, room_id, uid)),
-                )
-                .await;
-        });
+            let Ok(mut conn) = pool.get_conn().await else { return false };
+            conn.exec_drop(
+                "UPDATE social_voice_room_members SET role = ?, updated_at = NOW() WHERE room_id = ? AND user_id = ?",
+                Params::from((role, room_id, uid)),
+            )
+            .await
+            .is_ok()
+        })
     }
 
     fn delete_member(&self, room_id: i64, uid: i64) {
@@ -409,14 +426,6 @@ impl RoomStore for MySqlRoomStore {
         self.rt.block_on(async move {
             let Ok(mut conn) = pool.get_conn().await else { return };
             let _ = conn.exec_drop("DELETE FROM social_voice_room_members WHERE room_id = ? AND user_id = ?", Params::from((room_id, uid))).await;
-        });
-    }
-
-    fn delete_room_members(&self, room_id: i64) {
-        let pool = self.pool.clone();
-        self.rt.block_on(async move {
-            let Ok(mut conn) = pool.get_conn().await else { return };
-            let _ = conn.exec_drop("DELETE FROM social_voice_room_members WHERE room_id = ?", Params::from((room_id,))).await;
         });
     }
 
@@ -490,13 +499,12 @@ mod tests {
             eprintln!("skipped: Redis 不可用");
             return;
         };
-        let id = s.create_room(999001, "it-live");
+        let id = s.create_room(999001, "it-live", "127.0.0.1", "127.0.0.1");
         assert!(id > 0, "create_room 失败（MySQL 不可用？）");
         let row = s.find_room(id).expect("room 应可查");
         assert_eq!(row.title, "it-live");
         assert_eq!(row.status, 1);
-        s.set_room_urls(id, "rtmp://127.0.0.1/live/1", "http://127.0.0.1/hls/1.m3u8");
-        assert_eq!(s.find_room(id).unwrap().push_url, "rtmp://127.0.0.1/live/1");
+        assert_eq!(row.push_url, format!("rtmp://127.0.0.1/live/{}", id));
         let online = "social:it:live:online";
         s.sadd(online, 999001);
         s.sadd(online, 999002);
@@ -506,7 +514,7 @@ mod tests {
         s.danmaku_push(dk, "{\"n\":1}", 5);
         s.danmaku_push(dk, "{\"n\":2}", 5);
         assert_eq!(s.danmaku_range(dk, 5).len(), 2);
-        s.set_room_closed(id, "1970-01-01 00:00:00");
+        assert!(s.set_room_closed(id, "1970-01-01 00:00:00"));
         assert_eq!(s.find_room(id).unwrap().status, 0);
         s.del(online);
         s.del(dk);
@@ -530,21 +538,22 @@ mod tests {
         };
         let room_id = s.create_room(999001, "it-voice");
         assert!(room_id > 0, "create_room 失败（MySQL 不可用？）");
-        s.insert_member(room_id, 999001, 1);
-        s.insert_member(room_id, 999002, 0);
-        s.insert_member(room_id, 999001, 1); // firstOrCreate：重复插入保留原 role
+        assert!(s.insert_member(room_id, 999001, 1));
+        assert!(s.insert_member(room_id, 999002, 0));
+        assert!(s.insert_member(room_id, 999001, 1)); // firstOrCreate：重复插入保留原 role
         assert_eq!(s.member_role(room_id, 999001), Some(1));
         assert_eq!(s.role_count(room_id, 1), 1);
         assert_eq!(s.member_uids(room_id).len(), 2);
         let online = format!("social:it:room:{}:online", room_id);
         s.sadd(&online, 999002);
         assert!(s.smembers(&online).contains(&999002));
-        s.set_member_role(room_id, 999002, 1);
+        assert!(s.set_member_role(room_id, 999002, 1));
         assert_eq!(s.role_count(room_id, 1), 2);
         s.delete_member(room_id, 999002);
         assert_eq!(s.member_uids(room_id).len(), 1);
-        s.set_room_closed(room_id);
+        assert!(s.close_room(room_id));
         assert_eq!(s.find_room(room_id).unwrap().status, 0);
+        assert!(s.member_uids(room_id).is_empty()); // close_room 事务同时清空成员表
         s.del(&online);
         let opts = mysql_opts();
         s.rt.block_on(async move {

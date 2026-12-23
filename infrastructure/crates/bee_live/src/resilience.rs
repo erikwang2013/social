@@ -47,43 +47,53 @@ impl CircuitBreaker {
         }
     }
 
-    pub fn call<T, E, F>(&self, f: F) -> Result<T, BreakerError<E>>
-    where
-        F: FnOnce() -> Result<T, E>,
-    {
+    /// 非阻塞预检：闭合/半开返回 Ok；Open 未到期返回 Err（短路）。到期转 HalfOpen 放行探测。
+    pub fn try_acquire(&self) -> Result<(), BreakerError<()>> {
         let mut g = self.inner.lock().unwrap();
         match g.state {
             State::Open => {
                 if g.opened_at.map(|t| t.elapsed() >= self.open_duration).unwrap_or(false) {
                     g.state = State::HalfOpen;
+                    Ok(())
                 } else {
-                    return Err(BreakerError::Open);
+                    Err(BreakerError::Open)
                 }
             }
-            State::HalfOpen | State::Closed => {}
+            State::HalfOpen | State::Closed => Ok(()),
         }
-        drop(g);
+    }
 
+    /// 记录调用结果并推进状态机（与 `try_acquire` 配对，供 async 调用方使用）
+    pub fn record(&self, ok: bool) {
+        let mut g = self.inner.lock().unwrap();
+        if ok {
+            g.failures = 0;
+            g.opened_at = None;
+            g.state = State::Closed;
+        } else if g.state == State::HalfOpen {
+            g.state = State::Open;
+            g.opened_at = Some(Instant::now());
+        } else {
+            g.failures += 1;
+            if g.failures >= self.threshold {
+                g.state = State::Open;
+                g.opened_at = Some(Instant::now());
+            }
+        }
+    }
+
+    pub fn call<T, E, F>(&self, f: F) -> Result<T, BreakerError<E>>
+    where
+        F: FnOnce() -> Result<T, E>,
+    {
+        self.try_acquire().map_err(|_| BreakerError::<E>::Open)?;
         match f() {
             Ok(v) => {
-                let mut g = self.inner.lock().unwrap();
-                g.failures = 0;
-                g.opened_at = None;
-                g.state = State::Closed;
+                self.record(true);
                 Ok(v)
             }
             Err(e) => {
-                let mut g = self.inner.lock().unwrap();
-                if g.state == State::HalfOpen {
-                    g.state = State::Open;
-                    g.opened_at = Some(Instant::now());
-                } else {
-                    g.failures += 1;
-                    if g.failures >= self.threshold {
-                        g.state = State::Open;
-                        g.opened_at = Some(Instant::now());
-                    }
-                }
+                self.record(false);
                 Err(BreakerError::Inner(e))
             }
         }
@@ -183,5 +193,19 @@ mod tests {
         assert_eq!(v, 42);
         let v = fallback(|| Ok::<i32, &str>(7), || 42);
         assert_eq!(v, 7);
+    }
+
+    #[test]
+    fn breaker_manual_acquire_and_record() {
+        let b = CircuitBreaker::new(2, Duration::from_millis(20));
+        assert!(b.try_acquire().is_ok());
+        b.record(false);
+        assert!(b.try_acquire().is_ok());
+        b.record(false);
+        assert_eq!(b.try_acquire(), Err(BreakerError::Open));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(b.try_acquire().is_ok()); // 半开探测
+        b.record(true);
+        assert!(b.try_acquire().is_ok());
     }
 }

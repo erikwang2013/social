@@ -7,6 +7,7 @@ use app\model\GiftGiven;
 use app\model\LiveRoom;
 use app\model\StreamerEarning;
 use app\model\Wallet;
+use app\ws\Deliverer;
 use app\ws\Envelope;
 use app\ws\WsRedis;
 use support\Db;
@@ -89,13 +90,17 @@ class GiftService
             }
         }
 
-        // 仅新礼物广播特效；幂等重试不重复推送。HTTP 进程走跨进程队列（ws worker 消费直推，与 Rust 广播同通道）
+        // 仅新礼物广播特效；幂等重试不重复推送。统一走 Deliverer（本机直推 / 跨节点按 ws:user 路由）
         if ($created) {
             try {
-                WsRedis::call(fn($r) => $r->rpush('social:live:broadcast', Envelope::encode(Envelope::T_LIVE_GIFT, [
+                $payload = Envelope::encode(Envelope::T_LIVE_GIFT, [
                     'room_id' => $room->id, 'from_uid' => $fromUid, 'to_uid' => $room->owner_id,
                     'gift_id' => $gift->id, 'quantity' => $quantity, 'effect_key' => $gift->effect_key,
-                ])));
+                ]);
+                $uids = WsRedis::call(fn($r) => $r->smembers('live:room:' . $room->id . ':online')) ?? [];
+                foreach ($uids as $uid) {
+                    Deliverer::pushToMember((int) $uid, $payload, false);
+                }
             } catch (Throwable) {
                 // ponytail: 广播失败不影响账务，礼物已送出
             }

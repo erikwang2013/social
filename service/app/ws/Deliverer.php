@@ -6,10 +6,9 @@ use app\model\ConversationMember;
 use app\model\Message;
 
 /**
- * 投递：本机在线直推；离线入队 im:offline:{uid}（cap 200）+ PushProvider。
- * ponytail: 未做跨节点 pub/sub —— workerman 5 已移除 Redis 协议（subscribe 需自定义 RESP 协议），
- * 当前单进程（ws worker count=1，见 config/process.php）语义等价（本地直推/离线队列均不依赖订阅）；
- * 多 worker 时在 pushToMember 离线分支前补 pub/sub 或按 nodeId 路由即可。
+ * 投递：本机在线直推；其他节点按 ws:user 索引入节点队列 ws:node:{nodeId}:push，由该节点定时器本机直推；
+ * 目标无连接时按标记落离线队列 im:offline:{uid}（cap 200）+ PushProvider。
+ * 节点队列消费端（WsServer）只做本机直推/离线落队，不再二次路由，避免环路。
  */
 final class Deliverer
 {
@@ -83,6 +82,26 @@ final class Deliverer
 
     /** CallCenter 默认 sendFn 复用（1v1 通话帧本机直推，不排队） */
     public static function pushToMember(int $uid, string $payload, bool $queueIfOffline): void
+    {
+        $fd = ConnectionRegistry::localFd($uid);
+        if ($fd !== null) {
+            self::sendFrame($fd, $payload);
+            return;
+        }
+        $node = ConnectionRegistry::nodeOf($uid);
+        if ($node !== null && $node !== ConnectionRegistry::nodeId()) {
+            WsRedis::pushCapped('ws:node:' . $node . ':push', json_encode([
+                'uid' => $uid, 'frame' => $payload, 'offline' => $queueIfOffline,
+            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), 1000, 300);
+            return;
+        }
+        if ($queueIfOffline) {
+            self::queueOffline($uid, $payload);
+        }
+    }
+
+    /** 节点队列消费：只做本机直推，无本机连接时按标记落离线队列 */
+    public static function pushLocal(int $uid, string $payload, bool $queueIfOffline): void
     {
         $fd = ConnectionRegistry::localFd($uid);
         if ($fd !== null) {

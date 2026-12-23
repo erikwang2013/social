@@ -22,6 +22,8 @@ pub enum LiveError {
     Forbidden,
     #[error("live_mic_full")]
     MicFull,
+    #[error("live_storage_failed")]
+    Storage,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -38,11 +40,11 @@ pub struct RoomRow {
 
 /// 存储契约：键名与命令序列与 PHP 版逐字节一致。
 pub trait LiveStore: Send + Sync {
-    fn create_room(&self, owner: i64, title: &str) -> i64;
-    fn set_room_urls(&self, id: i64, push_url: &str, play_url: &str);
+    /// 单次写入建房间（含推拉流地址），避免 INSERT 后 UPDATE 两步中断留下空 URL 房间；失败返回 0
+    fn create_room(&self, owner: i64, title: &str, rtmp_host: &str, hls_host: &str) -> i64;
     fn find_room(&self, id: i64) -> Option<RoomRow>;
     fn list_rooms(&self, offset: u64, limit: u64) -> Vec<RoomRow>;
-    fn set_room_closed(&self, id: i64, ended_at: &str);
+    fn set_room_closed(&self, id: i64, ended_at: &str) -> bool;
     fn sadd(&self, key: &str, member: i64);
     fn srem(&self, key: &str, member: i64);
     fn smembers(&self, key: &str) -> Vec<i64>;
@@ -81,8 +83,8 @@ pub fn sign_play_url(room_id: i64, hls_host: &str) -> String {
 
 type SendFn = Box<dyn Fn(i64, String) + Send + Sync>;
 
-/// 直播状态机（无 IO）。`send` 注入投递回调：生产路径做本机直推或
-/// rpush `social:live:broadcast`（PHP WS worker 消费），协议见 `protocol::Envelope`。
+/// 直播状态机（无 IO）。`send` 注入投递回调：生产路径把 `{uid, frame}` 入队
+/// `social:live:broadcast`（PHP WS worker 原子消费后按 uid 路由投递），协议见 `protocol::Envelope`。
 pub struct LiveCenter<S: LiveStore> {
     store: S,
     cfg: LiveConfig,
@@ -95,10 +97,10 @@ impl<S: LiveStore> LiveCenter<S> {
     }
 
     pub fn create(&self, owner: i64, title: &str) -> i64 {
-        let id = self.store.create_room(owner, title);
-        let push = sign_push_url(id, &self.cfg.rtmp_host);
-        let play = sign_play_url(id, &self.cfg.hls_host);
-        self.store.set_room_urls(id, &push, &play);
+        let id = self.store.create_room(owner, title, &self.cfg.rtmp_host, &self.cfg.hls_host);
+        if id <= 0 {
+            return 0;
+        }
         // 开播瞬间房主 WS 未连（REST 触发），join 不广播——否则入跨进程队列成幽灵帧
         let _ = self.join(id, owner, false);
         id
@@ -149,7 +151,10 @@ impl<S: LiveStore> LiveCenter<S> {
         if room.status != 1 {
             return Err(LiveError::RoomNotFound);
         }
-        self.store.set_room_closed(room_id, &now());
+        if !self.store.set_room_closed(room_id, &now()) {
+            // DB 未落 status=0 时不广播、不删 Redis 键，避免房间仍 live 但在线态被清空
+            return Err(LiveError::Storage);
+        }
         // 先广播后删键：broadcast 依赖在线集合拿接收者
         self.broadcast(room_id, T_LIVE_CLOSED, json!({"room_id": room_id}));
         for uid in self.store.smembers(&self.online_key(room_id)) {
@@ -260,34 +265,31 @@ pub struct InMemoryLiveStore {
 
 impl InMemoryLiveStore {
     pub fn new() -> Self {
-        Self::default()
+        Self { next_id: AtomicI64::new(1), ..Default::default() }
     }
 }
 
 impl LiveStore for InMemoryLiveStore {
-    fn create_room(&self, owner: i64, title: &str) -> i64 {
+    fn create_room(&self, owner: i64, title: &str, rtmp_host: &str, hls_host: &str) -> i64 {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let push_url = sign_push_url(id, rtmp_host);
+        let play_url = sign_play_url(id, hls_host);
         let mut rooms = self.rooms.lock().unwrap();
-        rooms.insert(id, RoomRow { id, owner_id: owner, title: title.into(), status: 1, ..Default::default() });
+        rooms.insert(id, RoomRow { id, owner_id: owner, title: title.into(), status: 1, push_url, play_url, ..Default::default() });
         id
-    }
-
-    fn set_room_urls(&self, id: i64, push_url: &str, play_url: &str) {
-        if let Some(r) = self.rooms.lock().unwrap().get_mut(&id) {
-            r.push_url = push_url.into();
-            r.play_url = play_url.into();
-        }
     }
 
     fn find_room(&self, id: i64) -> Option<RoomRow> {
         self.rooms.lock().unwrap().get(&id).cloned()
     }
 
-    fn set_room_closed(&self, id: i64, ended_at: &str) {
+    fn set_room_closed(&self, id: i64, ended_at: &str) -> bool {
         if let Some(r) = self.rooms.lock().unwrap().get_mut(&id) {
             r.status = 0;
             r.ended_at = Some(ended_at.into());
+            return true;
         }
+        false
     }
 
     fn list_rooms(&self, offset: u64, limit: u64) -> Vec<RoomRow> {

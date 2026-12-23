@@ -20,7 +20,41 @@ final class ConnectionRegistry
 
     public static function nodeId(): string
     {
-        return self::$nodeId !== '' ? self::$nodeId : gethostname();
+        // 未显式配置时按 host:pid 生成：同机多 worker 与多机部署下节点队列互不串
+        return self::$nodeId !== '' ? self::$nodeId : gethostname() . ':' . getmypid();
+    }
+
+    /** 目标 uid 当前连接所在节点（ws:user:{uid} 心跳 TTL 60s），无连接/索引过期返回 null */
+    public static function nodeOf(int $uid): ?string
+    {
+        $node = WsRedis::call(fn ($r) => $r->get('ws:user:' . $uid));
+        return is_string($node) && $node !== '' ? $node : null;
+    }
+
+    /** 登出踢线：按 ws:user 索引路由到持有连接的 ws worker 的节点队列（未连接则无需踢） */
+    public static function enqueueKick(int $uid, string $sid): void
+    {
+        $node = self::nodeOf($uid);
+        if ($node === null) {
+            return;
+        }
+        WsRedis::pushCapped('ws:node:' . $node . ':kick', "{$uid}:{$sid}", 500, 300);
+    }
+
+    /** 定时刷新本机全部连接的节点索引，防客户端长时间不 ping 导致 ws:user 过期路由失效 */
+    public static function refreshAll(): void
+    {
+        if (self::$fdToUid === []) {
+            return;
+        }
+        $node = self::nodeId();
+        WsRedis::call(function ($r) use ($node) {
+            foreach (self::$fdToUid as $fd => $uid) {
+                $r->setex('ws:conn:' . $fd, 60, (string) $uid);
+                $r->setex('ws:user:' . $uid, 60, $node);
+            }
+            return true;
+        });
     }
 
     /** @return int|null 被替换的旧 fd（供踢出），无则 null */
@@ -29,6 +63,11 @@ final class ConnectionRegistry
         $oldFd = self::$uidToFd[$uid] ?? null;
         if ($oldFd !== null && $oldFd !== $fd) {
             unset(self::$fdToUid[$oldFd], self::$fdToSid[$oldFd]);
+        }
+        // 跨节点单连接策略：同 uid 已在其他节点连接时通知其节点踢旧连接（仅同节点自动踢旧 fd）
+        $prevNode = self::nodeOf($uid);
+        if ($prevNode !== null && $prevNode !== self::nodeId()) {
+            WsRedis::pushCapped('ws:node:' . $prevNode . ':kick', "{$uid}:*", 500, 300);
         }
         self::$fdToUid[$fd] = $uid;
         self::$uidToFd[$uid] = $fd;

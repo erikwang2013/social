@@ -39,7 +39,8 @@ return [
     'ws' => [
         'handler' => \app\ws\WsServer::class,
         'listen' => 'websocket://0.0.0.0:8789',
-        // 单 worker：本机 fd 直推表按进程隔离，多 worker 下跨进程投递会丢帧（见 Deliverer 注释）
+        // 单 worker：本机 fd 直推表按进程隔离；跨进程/跨节点投递经 Redis 节点队列路由（见 Deliverer），
+        // 节点 id 未显式配置时按 host:pid 生成，如需多 worker 可调大 count
         'count' => 1,
         'user' => '',
         'group' => '',

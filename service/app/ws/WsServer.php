@@ -15,6 +15,7 @@ class WsServer
 {
     private static ?Worker $worker = null;
     private static bool $liveDrainStarted = false;
+    private static int $lastMaintenance = 0;
 
     public function __construct(string $nodeId = '')
     {
@@ -26,35 +27,33 @@ class WsServer
         self::$worker = $worker;
     }
 
-    /** 跨进程直播广播桥定时器：仅子进程事件循环运行中注册才生效（webman 自定义进程 onWorkerStart 在 master 执行） */
+    /** 节点定时器：仅子进程事件循环运行中注册才生效（webman 自定义进程 onWorkerStart 在 master 执行） */
     private static function ensureLiveDrain(): void
     {
         if (self::$liveDrainStarted) {
             return;
         }
         self::$liveDrainStarted = true;
-        // HTTP worker 入队 social:live:broadcast，ws worker 定时消费直推
-        // ponytail: 单 ws worker（config/process.php）独占消费无竞争；多 ws worker 时需换 stream/claim
         \Workerman\Timer::add(0.1, function () {
             self::drainLiveBroadcast();
-            self::drainWsKick();
+            self::drainNodePush();
+            self::drainNodeKick();
+            if (time() - self::$lastMaintenance >= 30) {
+                self::$lastMaintenance = time();
+                ConnectionRegistry::refreshAll();
+                StateCleaner::run();
+            }
         });
     }
 
-    /** 登出队列：HTTP worker 入队 uid:sid，ws worker 只踢同 sid 的本机连接，避免误踢新会话 */
-    private static function drainWsKick(): void
+    /** 节点踢线队列：登出按 ws:user 索引路由到本节点，只踢同 sid 的本机连接，避免误踢新会话 */
+    private static function drainNodeKick(): void
     {
-        $items = WsRedis::call(function ($r) {
-            $items = $r->lrange('social:ws:kick', 0, 20) ?: [];
-            if ($items !== []) {
-                $r->ltrim('social:ws:kick', count($items), -1);
-            }
-            return $items;
-        }) ?? [];
-        foreach ($items as $item) {
+        foreach (WsRedis::popList('ws:node:' . ConnectionRegistry::nodeId() . ':kick', 200) as $item) {
             [$uid, $sid] = array_pad(explode(':', (string) $item, 2), 2, '');
             $uid = (int) $uid;
-            if ($uid > 0 && ConnectionRegistry::sidForUid($uid) === $sid) {
+            // sid='*' 为跨节点单连接策略的强制踢线（同 uid 新连接落在其他节点）
+            if ($uid > 0 && ($sid === '*' || ConnectionRegistry::sidForUid($uid) === $sid)) {
                 $fd = ConnectionRegistry::localFd($uid);
                 if ($fd !== null) {
                     self::kick($fd);
@@ -63,24 +62,29 @@ class WsServer
         }
     }
 
-    private static function drainLiveBroadcast(): void
+    /** 其他节点/进程入队的定向推送：{uid, frame, offline} → 本机直推或离线落队 */
+    private static function drainNodePush(): void
     {
-        $frames = WsRedis::call(function ($r) {
-            $frames = $r->lrange('social:live:broadcast', 0, 20) ?: [];
-            if ($frames !== []) {
-                $r->ltrim('social:live:broadcast', count($frames), -1);
-            }
-            return $frames;
-        });
-        foreach ($frames as $frame) {
-            $dec = json_decode((string) $frame, true);
-            $roomId = (int) ($dec['data']['room_id'] ?? 0);
-            if ($roomId <= 0) {
+        foreach (WsRedis::popList('ws:node:' . ConnectionRegistry::nodeId() . ':push', 200) as $raw) {
+            $msg = json_decode((string) $raw, true);
+            if (!is_array($msg) || !is_string($msg['frame'] ?? null)) {
                 continue;
             }
-            $uids = WsRedis::call(fn($r) => $r->smembers('live:room:' . $roomId . ':online')) ?? [];
-            foreach ($uids as $uid) {
-                Deliverer::pushToMember((int) $uid, (string) $frame, false);
+            Deliverer::pushLocal((int) ($msg['uid'] ?? 0), $msg['frame'], (bool) ($msg['offline'] ?? false));
+        }
+    }
+
+    /** Rust gRPC 入队的推送消息（{uid, frame}，uid 为目标用户）：按 uid 路由投递 */
+    private static function drainLiveBroadcast(): void
+    {
+        foreach (WsRedis::popList('social:live:broadcast', 200) as $raw) {
+            $msg = json_decode((string) $raw, true);
+            if (!is_array($msg) || !is_string($msg['frame'] ?? null)) {
+                continue;
+            }
+            $uid = (int) ($msg['uid'] ?? 0);
+            if ($uid > 0) {
+                Deliverer::pushToMember($uid, $msg['frame'], false);
             }
         }
     }
@@ -115,19 +119,12 @@ class WsServer
         self::ensureLiveDrain();
     }
 
-    /** 连接就绪后冲刷离线队列（先 ready 后帧，客户端按序处理；单连接策略下无并发消费） */
+    /** 连接就绪后冲刷离线队列（先 ready 后帧，客户端按序处理；原子取出防跨节点并发重复投递） */
     private static function drainOffline(TcpConnection $conn, int $uid): void
     {
-        WsRedis::call(function ($r) use ($conn, $uid) {
-            $frames = $r->lrange('im:offline:' . $uid, 0, -1) ?: [];
-            if ($frames !== []) {
-                $r->del('im:offline:' . $uid);
-            }
-            foreach ($frames as $frame) {
-                $conn->send($frame);
-            }
-            return true;
-        });
+        foreach (WsRedis::takeList('im:offline:' . $uid) as $frame) {
+            $conn->send((string) $frame);
+        }
     }
 
     public function onMessage(TcpConnection $conn, string $data): void

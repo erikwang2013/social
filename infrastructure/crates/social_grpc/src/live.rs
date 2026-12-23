@@ -6,6 +6,7 @@
 tonic::include_proto!("social");
 
 use bee_live::live::{LiveCenter, LiveConfig, LiveError};
+use bee_live::resilience::{CircuitBreaker, RateLimiter};
 use bee_live::store::{MySqlLiveStore, MySqlRoomStore, RedisConn, mysql_opts};
 use bee_live::upload::{MAX_BYTES, temp_upload_path, valid_file_name, VoiceStorage};
 use bee_live::voice::{RoomCenter, RoomError, sfu_http};
@@ -49,6 +50,7 @@ fn live_err(e: LiveError) -> LiveReply {
         LiveError::RoomNotFound => err_reply(404, "live.room_not_found", "直播间不存在或已结束"),
         LiveError::Forbidden => err_reply(403, "live.room_forbidden", "仅房主可关播"),
         LiveError::MicFull => err_reply(422, "live.mic_full", "麦位已满"),
+        LiveError::Storage => err_reply(503, "live.storage_failed", "直播服务暂不可用"),
     }
 }
 
@@ -57,6 +59,7 @@ fn room_err(e: RoomError) -> LiveReply {
         RoomError::RoomNotFound => err_reply(404, "voice.room_not_found", "房间不存在或已关闭"),
         RoomError::Forbidden => err_reply(403, "voice.room_forbidden", "仅房主可关房"),
         RoomError::MicFull => err_reply(422, "voice.mic_full", "麦位已满"),
+        RoomError::Storage => err_reply(503, "voice.storage_failed", "语音服务暂不可用"),
     }
 }
 
@@ -75,20 +78,59 @@ where
     tokio::task::spawn_blocking(f).await.map_err(|_| Status::internal("live worker panic"))
 }
 
+/// 弹性守卫：gRPC 入口统一限流（每 uid+方法 60/min，进程内）与熔断
+/// （连续 5 次 5xx / worker 异常 → 短路 30s 返回 503；半开探测成功即恢复）。
+struct Guard {
+    limiter: RateLimiter,
+    breaker: CircuitBreaker,
+}
+
+impl Guard {
+    fn new() -> Self {
+        Self {
+            limiter: RateLimiter::new(60, std::time::Duration::from_secs(60)),
+            breaker: CircuitBreaker::new(5, std::time::Duration::from_secs(30)),
+        }
+    }
+}
+
+async fn run_guarded<F>(guard: &Guard, uid: i64, method: &str, f: F) -> Result<LiveReply, Status>
+where
+    F: FnOnce() -> LiveReply + Send + 'static,
+{
+    if !guard.limiter.allow(&format!("{uid}:{method}")) {
+        return Ok(err_reply(429, "rate_limited", "请求过于频繁"));
+    }
+    if guard.breaker.try_acquire().is_err() {
+        return Ok(err_reply(503, "service_degraded", "服务暂时不可用"));
+    }
+    match blocking(f).await {
+        Ok(reply) => {
+            guard.breaker.record(reply.code < 500);
+            Ok(reply)
+        }
+        Err(e) => {
+            guard.breaker.record(false);
+            Err(e)
+        }
+    }
+}
+
 pub struct LiveSvc {
     live: Arc<LiveCenter<MySqlLiveStore>>,
+    guard: Guard,
 }
 
 impl LiveSvc {
     pub fn from_env() -> Option<Self> {
         let store = MySqlLiveStore::from_env()?;
         let queue = RedisConn::from_env();
-        let send = Box::new(move |_uid: i64, payload: String| {
+        let send = Box::new(move |uid: i64, payload: String| {
             if let Some(q) = &queue {
-                q.enqueue_broadcast(&payload);
+                q.enqueue_push(uid, &payload);
             }
         });
-        Some(Self { live: Arc::new(LiveCenter::new(store, LiveConfig::from_env(), send)) })
+        Some(Self { live: Arc::new(LiveCenter::new(store, LiveConfig::from_env(), send)), guard: Guard::new() })
     }
 }
 
@@ -101,8 +143,11 @@ impl LiveService for LiveSvc {
             return Ok(Response::new(err_reply(400, "live.title_invalid", "标题需 1-100 字符")));
         }
         let live = Arc::clone(&self.live);
-        let reply = blocking(move || {
+        let reply = run_guarded(&self.guard, r.uid, "live.create_room", move || {
             let room_id = live.create(r.uid, &title);
+            if room_id <= 0 {
+                return err_reply(500, "live.create_failed", "开播失败");
+            }
             let (push, play) = live.find_room(room_id).map(|x| (x.push_url, x.play_url)).unwrap_or_default();
             ok_reply(json!({"room_id": room_id, "push_url": push, "play_url": play}))
         })
@@ -115,7 +160,7 @@ impl LiveService for LiveSvc {
         let limit = if r.limit > 0 { r.limit as u64 } else { 20 };
         let offset = r.offset.max(0) as u64;
         let live = Arc::clone(&self.live);
-        let reply = blocking(move || {
+        let reply = run_guarded(&self.guard, r.uid, "live.list_rooms", move || {
             let list: Vec<Value> = live
                 .list_rooms(offset, limit)
                 .into_iter()
@@ -137,7 +182,7 @@ impl LiveService for LiveSvc {
     async fn room_detail(&self, req: Request<IdRequest>) -> Result<Response<LiveReply>, Status> {
         let r = req.into_inner();
         let live = Arc::clone(&self.live);
-        let reply = blocking(move || {
+        let reply = run_guarded(&self.guard, r.uid, "live.room_detail", move || {
             let Some(room) = live.find_room(r.id) else {
                 return err_reply(404, "live.room_not_found", "直播间不存在或已结束");
             };
@@ -160,7 +205,7 @@ impl LiveService for LiveSvc {
     async fn close_room(&self, req: Request<IdRequest>) -> Result<Response<LiveReply>, Status> {
         let r = req.into_inner();
         let live = Arc::clone(&self.live);
-        let reply = blocking(move || match live.close(r.id, r.uid) {
+        let reply = run_guarded(&self.guard, r.uid, "live.close_room", move || match live.close(r.id, r.uid) {
             Ok(()) => ok_reply(json!({"room_id": r.id})),
             Err(e) => live_err(e),
         })
@@ -171,7 +216,7 @@ impl LiveService for LiveSvc {
     async fn mic_up(&self, req: Request<IdRequest>) -> Result<Response<LiveReply>, Status> {
         let r = req.into_inner();
         let live = Arc::clone(&self.live);
-        let reply = blocking(move || match live.mic_up(r.id, r.uid) {
+        let reply = run_guarded(&self.guard, r.uid, "live.mic_up", move || match live.mic_up(r.id, r.uid) {
             Ok(()) => ok_reply(json!({"room_id": r.id})),
             Err(e) => live_err(e),
         })
@@ -182,7 +227,7 @@ impl LiveService for LiveSvc {
     async fn mic_down(&self, req: Request<IdRequest>) -> Result<Response<LiveReply>, Status> {
         let r = req.into_inner();
         let live = Arc::clone(&self.live);
-        let reply = blocking(move || {
+        let reply = run_guarded(&self.guard, r.uid, "live.mic_down", move || {
             live.mic_down(r.id, r.uid);
             ok_reply(json!({"room_id": r.id}))
         })
@@ -194,20 +239,21 @@ impl LiveService for LiveSvc {
 pub struct VoiceSvc {
     voice: Arc<RoomCenter<MySqlRoomStore>>,
     storage: Arc<VoiceStorage>,
+    guard: Guard,
 }
 
 impl VoiceSvc {
     pub async fn from_env() -> Option<Self> {
         let store = MySqlRoomStore::from_env()?;
         let queue = RedisConn::from_env();
-        let send = Box::new(move |_uid: i64, payload: String| {
+        let send = Box::new(move |uid: i64, payload: String| {
             if let Some(q) = &queue {
-                q.enqueue_broadcast(&payload);
+                q.enqueue_push(uid, &payload);
             }
         });
         let voice = Arc::new(RoomCenter::new(store, send, Box::new(sfu_http)));
         let storage = Arc::new(VoiceStorage::from_active_provider().await.ok()?);
-        Some(Self { voice, storage })
+        Some(Self { voice, storage, guard: Guard::new() })
     }
 }
 
@@ -220,8 +266,11 @@ impl VoiceService for VoiceSvc {
             return Ok(Response::new(err_reply(400, "voice.name_invalid", "房名需 1-100 字符")));
         }
         let voice = Arc::clone(&self.voice);
-        let reply = blocking(move || {
+        let reply = run_guarded(&self.guard, r.uid, "voice.create_room", move || {
             let room_id = voice.create(r.uid, &name);
+            if room_id <= 0 {
+                return err_reply(500, "voice.create_failed", "创建房间失败");
+            }
             ok_reply(json!({"room_id": room_id}))
         })
         .await?;
@@ -233,7 +282,7 @@ impl VoiceService for VoiceSvc {
         let limit = if r.limit > 0 { r.limit as u64 } else { 20 };
         let offset = r.offset.max(0) as u64;
         let voice = Arc::clone(&self.voice);
-        let reply = blocking(move || {
+        let reply = run_guarded(&self.guard, r.uid, "voice.list_rooms", move || {
             let list: Vec<Value> = voice
                 .list_rooms(offset, limit)
                 .into_iter()
@@ -254,7 +303,7 @@ impl VoiceService for VoiceSvc {
     async fn room_detail(&self, req: Request<IdRequest>) -> Result<Response<LiveReply>, Status> {
         let r = req.into_inner();
         let voice = Arc::clone(&self.voice);
-        let reply = blocking(move || {
+        let reply = run_guarded(&self.guard, r.uid, "voice.room_detail", move || {
             let Some(room) = voice.find_room(r.id) else {
                 return err_reply(404, "voice.room_not_found", "房间不存在或已关闭");
             };
@@ -278,7 +327,7 @@ impl VoiceService for VoiceSvc {
     async fn close_room(&self, req: Request<IdRequest>) -> Result<Response<LiveReply>, Status> {
         let r = req.into_inner();
         let voice = Arc::clone(&self.voice);
-        let reply = blocking(move || match voice.close(r.id, r.uid) {
+        let reply = run_guarded(&self.guard, r.uid, "voice.close_room", move || match voice.close(r.id, r.uid) {
             Ok(()) => ok_reply(json!({"room_id": r.id})),
             Err(e) => room_err(e),
         })

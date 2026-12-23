@@ -78,7 +78,7 @@ class RoomCenter
         }
         VoiceRoomMember::query()->where('room_id', $roomId)->delete();
         // 先广播后删在线集合：broadcast 依赖该集合拿到接收者（房主离房触发的 close 时房主已 srem，不影响成员）
-        // ponytail: REST 触发的 close（HTTP worker）broadcast 走本进程连接表为空 → 帧不达 WS 端；客户端以房间操作返回 room_not_found/rooms 列表收敛，跨进程推送待 pub/sub
+        // sendFn 默认走 Deliverer：HTTP/WS 进程广播均按 ws:user 索引跨进程/跨节点路由到持有连接的 worker
         $this->broadcast($roomId, ['type' => Envelope::T_ROOM_CLOSED, 'data' => ['room_id' => $roomId]]);
         WsRedis::call(fn($r) => $r->del('im:room:' . $roomId . ':online'));
     }
